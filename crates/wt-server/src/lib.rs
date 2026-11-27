@@ -2,6 +2,7 @@
 //! shard and connections; own WebSocket framing over TCP or TLS (rustls), reading into one
 //! shared buffer per worker. Spec §13.
 
+mod asn;
 mod auth;
 pub mod config;
 mod conn;
@@ -59,6 +60,10 @@ pub(crate) struct Shared {
     pub metrics: Option<MetricsListener>,
     /// Kernel thread id of each worker (0 until it starts; Linux), for `/metrics` CPU per worker.
     pub worker_tids: Vec<AtomicI32>,
+    /// IP → ASN for offer locality (`locality` in the config), and whether to read the client
+    /// address from `X-Real-IP`.
+    pub asn: Option<asn::Table>,
+    pub trust_x_real_ip: bool,
 }
 
 impl Shared {
@@ -264,6 +269,15 @@ pub fn start(config: Config) -> Result<Server, String> {
         Err(e) => return Err(format!("{}: {e}", index_path.display())),
     };
 
+    let asn = match &config.locality {
+        Some(l) => {
+            let table = asn::Table::load(&l.asn_file).map_err(|e| e.to_string())?;
+            crate::event!(Info, "asn_table_loaded", ranges = table.len());
+            Some(table)
+        }
+        None => None,
+    };
+
     let (senders, receivers): (Vec<_>, Vec<_>) =
         (0..workers).map(|_| mpsc::unbounded_channel()).unzip();
     let router = foldhash::fast::RandomState::default();
@@ -287,6 +301,8 @@ pub fn start(config: Config) -> Result<Server, String> {
             .map_or(0, |d| d.as_secs()),
         metrics: metrics_listener,
         worker_tids: (0..workers).map(|_| AtomicI32::new(0)).collect(),
+        trust_x_real_ip: config.locality.as_ref().is_some_and(|l| l.trust_x_real_ip),
+        asn,
     });
     let certs: Vec<_> = shared
         .certs()

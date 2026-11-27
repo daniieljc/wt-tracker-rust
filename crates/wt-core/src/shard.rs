@@ -63,6 +63,18 @@ type Idx = u32;
 struct Slot {
     conn: ConnId,
     member: Idx,
+    /// Network of the peer's connection (its ASN; 0 = unknown), see [`PeerOrigin`].
+    asn: u32,
+}
+
+/// Where the connection of the request being processed comes from, set by the I/O layer
+/// before each request ([`Shard::set_origin`]). Peers keep the `asn` of the connection that
+/// added them; offers of an announcer with `prefer_local` go first to peers with its `asn`
+/// (same ISP: WebRTC connects more often and sooner), the rest at random as usual.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct PeerOrigin {
+    pub asn: u32,
+    pub prefer_local: bool,
 }
 
 struct Swarm {
@@ -110,6 +122,11 @@ pub struct Shard {
     hasher: RandomState,
     rng: fastrand::Rng,
     scratch: Vec<Idx>,
+    origin: PeerOrigin,
+    /// Offers sent by announcers with `prefer_local`, and how many of them went to a peer
+    /// with the announcer's ASN.
+    local_offers: u64,
+    local_offers_same_asn: u64,
 }
 
 impl Shard {
@@ -125,7 +142,21 @@ impl Shard {
             hasher: RandomState::default(),
             rng: fastrand::Rng::with_seed(seed),
             scratch: Vec::new(),
+            origin: PeerOrigin::default(),
+            local_offers: 0,
+            local_offers_same_asn: 0,
         }
+    }
+
+    /// The origin of the connection whose requests follow (until the next call).
+    pub fn set_origin(&mut self, origin: PeerOrigin) {
+        self.origin = origin;
+    }
+
+    /// `(offers, same_asn)`: offers sent by announcers that prefer their own network, and
+    /// how many of them reached a peer of that network.
+    pub fn local_offer_counts(&self) -> (u64, u64) {
+        (self.local_offers, self.local_offers_same_asn)
     }
 
     pub fn settings(&self) -> &Settings {
@@ -320,6 +351,41 @@ impl Shard {
         let mut idx = match self.settings.offer_selection {
             OfferSelection::RandomWindow => self.rng.usize(..len),
             OfferSelection::RoundRobin => swarm.cursor as usize % len,
+            OfferSelection::RandomSample if self.origin.prefer_local && self.origin.asn != 0 => {
+                // Peers of the announcer's network first (random among them), then others at
+                // random. One pass over the swarm to split it.
+                let my_pos = self.members[me as usize].pos as usize;
+                let asn = self.origin.asn;
+                let mut same: SmallVec<[usize; 32]> = SmallVec::new();
+                let mut rest: Vec<usize> = Vec::with_capacity(others);
+                for (k, slot) in swarm.slots.iter().enumerate() {
+                    if k == my_pos {
+                        continue;
+                    }
+                    if slot.asn == asn {
+                        same.push(k);
+                    } else {
+                        rest.push(k);
+                    }
+                }
+                let from_same = n.min(same.len());
+                // Partial Fisher-Yates: the first `from_same` of `same`, then of `rest`.
+                for i in 0..from_same {
+                    let j = self.rng.usize(i..same.len());
+                    same.swap(i, j);
+                }
+                for i in 0..n - from_same {
+                    let j = self.rng.usize(i..rest.len());
+                    rest.swap(i, j);
+                }
+                let picked = same[..from_same].iter().chain(&rest[..n - from_same]);
+                for (offer, &k) in offers.iter().zip(picked) {
+                    out.offer(swarm.slots[k].conn, from_peer_id, info_hash, offer);
+                }
+                self.local_offers += n as u64;
+                self.local_offers_same_asn += from_same as u64;
+                return;
+            }
             OfferSelection::RandomSample => {
                 // Floyd's algorithm: n distinct indices out of the `others` peers, which are
                 // the slots with the announcer's own slot cut out.
@@ -495,6 +561,7 @@ impl Shard {
         swarm.slots.push(Slot {
             conn: peer.conn,
             member: m,
+            asn: self.origin.asn,
         });
         if completed {
             swarm.completed += 1;

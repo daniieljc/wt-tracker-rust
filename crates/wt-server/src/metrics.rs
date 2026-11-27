@@ -499,6 +499,20 @@ pub(crate) async fn render(me: &Rc<Worker>) -> String {
         &stats,
         |s| s.expired,
     );
+    t.per_worker(
+        "wt_local_offers_total",
+        "counter",
+        "Offers of announcers that asked for peers of their own network (loc=1).",
+        &stats,
+        |s| s.local_offers,
+    );
+    t.per_worker(
+        "wt_local_offers_same_asn_total",
+        "counter",
+        "Of those, offers sent to a peer of the announcer's network (ASN).",
+        &stats,
+        |s| s.local_offers_same_asn,
+    );
     if shared.certs().next().is_some() {
         t.family(
             "wt_tls_reloads_total",

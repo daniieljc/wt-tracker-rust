@@ -45,6 +45,21 @@ pub struct Config {
     /// absent (spec §13.7).
     #[serde(default)]
     pub metrics: Option<MetricsConfig>,
+    /// Offers of announcers that ask for it go first to peers of their own network (ASN).
+    /// Off when absent.
+    #[serde(default)]
+    pub locality: Option<LocalityConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalityConfig {
+    /// iptoasn.com `ip2asn-combined.tsv` (IP ranges → ASN).
+    pub asn_file: PathBuf,
+    /// Take the client address from `X-Real-IP` (set it in the reverse proxy in front).
+    /// Otherwise the TCP peer address.
+    #[serde(default)]
+    pub trust_x_real_ip: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

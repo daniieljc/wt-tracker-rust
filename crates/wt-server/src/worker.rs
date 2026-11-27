@@ -15,7 +15,7 @@ use slab::Slab;
 use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::{LocalSet, spawn_local};
-use wt_core::{ConnId, Key, Outbox, Shard};
+use wt_core::{ConnId, Key, Outbox, PeerOrigin, Shard};
 use wt_proto::{Batch, Count, Encoder, Message, OwnedMessage, ProtoError};
 
 use crate::conn;
@@ -33,6 +33,8 @@ pub(crate) enum Event {
     Request {
         conn: ConnId,
         message: Box<OwnedMessage>,
+        /// The connection's network, for offer locality.
+        origin: PeerOrigin,
     },
     /// The connection closed: remove its peers from this shard.
     Disconnect { conn: ConnId },
@@ -94,6 +96,9 @@ pub(crate) struct ShardStats {
     pub http: [u64; HttpRoute::COUNT],
     /// Peers removed by expiry.
     pub expired: u64,
+    /// Offers of announcers asking for local peers, and how many reached their network.
+    pub local_offers: u64,
+    pub local_offers_same_asn: u64,
 }
 
 /// A shard's largest swarms `(info_hash key, peers)`, and its swarm count.
@@ -169,6 +174,8 @@ struct ConnEntry {
     placed: bool,
     /// The request's `Origin` header (`""`: none), for `/origins`.
     origin: Box<str>,
+    /// Its network, for offer locality (handed to the shard with each request).
+    peer_origin: PeerOrigin,
 }
 
 /// `ConnId` layout: worker (8 bits) | generation (24) | slot (32).
@@ -353,7 +360,12 @@ impl Worker {
 
     /// Registers a WebSocket connection: its id, writer wake-up and reader stop signal.
     /// `placed`: the connection already handled its first message (it moved here).
-    pub fn register(&self, placed: bool, origin: Box<str>) -> (ConnId, Rc<Notify>, Rc<Notify>) {
+    pub fn register(
+        &self,
+        placed: bool,
+        origin: Box<str>,
+        peer_origin: PeerOrigin,
+    ) -> (ConnId, Rc<Notify>, Rc<Notify>) {
         let generation = self.next_generation.get().wrapping_add(1) & 0xFF_FFFF;
         self.next_generation.set(generation);
         let notify = Rc::new(Notify::new());
@@ -368,6 +380,7 @@ impl Worker {
             closing: false,
             placed,
             origin,
+            peer_origin,
         });
         if placed {
             self.moved_in.set(self.moved_in.get() + 1);
@@ -473,6 +486,16 @@ impl Worker {
                 self.push_remote(shard, Event::Disconnect { conn });
             }
         }
+    }
+
+    /// The network of a connection of this worker (default if it is gone).
+    pub fn peer_origin_of(&self, conn: ConnId) -> PeerOrigin {
+        self.conns
+            .borrow()
+            .get(conn_slot(conn))
+            .filter(|e| e.generation == conn_generation(conn))
+            .map(|e| e.peer_origin)
+            .unwrap_or_default()
     }
 
     /// Frees the slot after the writer finished; returns the connection's origin (for a
@@ -641,21 +664,26 @@ impl Worker {
             self.remote_requests.set(self.remote_requests.get() + 1);
             // The frame is in the shared read buffer: one copy for the other worker.
             let message = Box::new(OwnedMessage::copy_from(frame, message));
-            self.push_remote(shard, Event::Request { conn, message });
+            let origin = self.peer_origin_of(conn);
+            self.push_remote(
+                shard,
+                Event::Request {
+                    conn,
+                    message,
+                    origin,
+                },
+            );
             Ok(())
         }
     }
 
     fn apply_local(self: &Rc<Self>, conn: ConnId, message: &Message<'_>) -> Result<(), ProtoError> {
+        let origin = self.peer_origin_of(conn);
         let (result, batch) = {
             let mut encoder = self.encoder.borrow_mut();
-            let result = wt_proto::apply(
-                &mut self.shard.borrow_mut(),
-                self.now(),
-                conn,
-                message,
-                &mut encoder,
-            );
+            let mut shard = self.shard.borrow_mut();
+            shard.set_origin(origin);
+            let result = wt_proto::apply(&mut shard, self.now(), conn, message, &mut encoder);
             (result, encoder.take())
         };
         self.dispatch(batch);
@@ -705,14 +733,26 @@ impl Worker {
                 let now = self.now();
                 for event in events {
                     match event {
-                        Event::Request { conn, message } => {
+                        Event::Request {
+                            conn,
+                            message,
+                            origin,
+                        } => {
                             let misrouted = self.misrouted(&shard, &message.message());
                             if let Some(owner) = misrouted {
                                 // Rare: the binding changed while the request was in flight.
-                                self.push_remote(owner, Event::Request { conn, message });
+                                self.push_remote(
+                                    owner,
+                                    Event::Request {
+                                        conn,
+                                        message,
+                                        origin,
+                                    },
+                                );
                                 self.track(conn, owner);
                                 continue;
                             }
+                            shard.set_origin(origin);
                             if let Err(e) = wt_proto::apply(
                                 &mut shard,
                                 now,
@@ -841,6 +881,8 @@ impl Worker {
             rejected: self.rejected.get(),
             http: self.http.get(),
             expired: self.expired.get(),
+            local_offers: shard.local_offer_counts().0,
+            local_offers_same_asn: shard.local_offer_counts().1,
         }
     }
 

@@ -29,6 +29,8 @@ pub struct Head {
     pub origin: Option<String>,
     /// `Authorization` (metrics listener basic auth).
     pub authorization: Option<String>,
+    /// `X-Real-IP`, set by a reverse proxy in front (offer locality).
+    pub real_ip: Option<String>,
 }
 
 /// Parses a complete request head at the start of `buf`: the head and its length, or `None` if
@@ -61,6 +63,8 @@ pub fn parse_head(buf: &[u8]) -> io::Result<Option<(Head, usize)>> {
                     head.origin = Some(value());
                 } else if h.name.eq_ignore_ascii_case("authorization") {
                     head.authorization = Some(value());
+                } else if h.name.eq_ignore_ascii_case("x-real-ip") {
+                    head.real_ip = Some(value());
                 }
             }
             Ok(Some((head, len)))

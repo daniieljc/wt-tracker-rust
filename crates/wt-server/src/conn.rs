@@ -12,7 +12,7 @@ use bytes::Bytes;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::spawn_local;
 use tokio::time::timeout;
-use wt_core::ConnId;
+use wt_core::{ConnId, PeerOrigin};
 
 use crate::http;
 use crate::reasons::{CloseReason, HttpRoute};
@@ -107,12 +107,18 @@ async fn serve(me: Rc<Worker>, listener: usize, stream: TcpStream, peer: SocketA
                 return ended(&me, CloseReason::SocketError, peer, opened);
             }
             info.web_sockets.fetch_add(1, Relaxed);
-            let endpoint = TrackerEndpoint::new(&me, false, origin_key(head.origin.as_deref()));
+            let endpoint = TrackerEndpoint::new(
+                &me,
+                false,
+                origin_key(head.origin.as_deref()),
+                peer_origin(&me, &head, peer),
+            );
             let result = driver::run(io, rest, limits(&me, listener), deflate, &endpoint).await;
             let conn = endpoint.conn;
             match (result, endpoint.moving.take()) {
                 // Moved before anything was applied: no shard holds the connection.
                 (Ok(parked), Some((worker, first))) => {
+                    let peer_origin = me.peer_origin_of(conn);
                     let origin = me.remove(conn).unwrap_or_default();
                     let adopt = Adopt {
                         listener,
@@ -121,6 +127,7 @@ async fn serve(me: Rc<Worker>, listener: usize, stream: TcpStream, peer: SocketA
                         peer,
                         opened,
                         origin,
+                        peer_origin,
                     };
                     me.push_remote(worker, Event::Adopt(Box::new(adopt)));
                 }
@@ -172,6 +179,8 @@ pub(crate) struct Adopt {
     opened: Instant,
     /// The request's `Origin`, counted on the worker that holds the connection.
     origin: Box<str>,
+    /// Its network, for offer locality.
+    peer_origin: PeerOrigin,
 }
 
 /// Continues a connection that moved to this worker.
@@ -184,8 +193,9 @@ pub(crate) async fn adopted(me: Rc<Worker>, adopt: Adopt) {
         peer,
         opened,
         origin,
+        peer_origin,
     } = adopt;
-    let endpoint = TrackerEndpoint::new(&me, true, origin);
+    let endpoint = TrackerEndpoint::new(&me, true, origin, peer_origin);
     // Placed connections never detach again; a parked result would be dropped (closed).
     let reason = driver::resume(parked, first, limits, &endpoint)
         .await
@@ -272,9 +282,29 @@ fn origin_key(origin: Option<&str>) -> Box<str> {
     format!("{}… ({} bytes)", &origin[..cut], origin.len()).into()
 }
 
+/// The connection's network for offer locality: the ASN of the client address (`X-Real-IP`
+/// when trusted, else the TCP peer), and whether it asked for local offers (`loc=1` in the
+/// query string). Default (off) without an ASN table.
+fn peer_origin(me: &Worker, head: &http::Head, peer: SocketAddr) -> PeerOrigin {
+    let Some(table) = &me.shared.asn else {
+        return PeerOrigin::default();
+    };
+    let ip = me
+        .shared
+        .trust_x_real_ip
+        .then(|| head.real_ip.as_deref()?.parse().ok())
+        .flatten()
+        .unwrap_or_else(|| peer.ip());
+    let query = head.path.split_once('?').map_or("", |(_, q)| q);
+    PeerOrigin {
+        asn: table.lookup(ip),
+        prefer_local: query.split('&').any(|kv| kv == "loc=1"),
+    }
+}
+
 impl TrackerEndpoint {
-    fn new(me: &Rc<Worker>, placed: bool, origin: Box<str>) -> Self {
-        let (conn, notify, closed) = me.register(placed, origin);
+    fn new(me: &Rc<Worker>, placed: bool, origin: Box<str>, peer_origin: PeerOrigin) -> Self {
+        let (conn, notify, closed) = me.register(placed, origin, peer_origin);
         if me.is_draining() {
             // Upgraded (or moved here) during a graceful shutdown.
             me.begin_close_with(conn, close::GOING_AWAY);
