@@ -106,6 +106,11 @@ All notable changes to this project are listed here. The format follows
 
 ### Fixed
 
+- A close the server starts (graceful shutdown 1001, a rejected message 1008 from another
+  worker) lost the messages queued after the first write batch (64 frames) and was sent as
+  1000, counted as `server_close`, when the client was behind on reads: the driver took one
+  batch from the queue and, not seeing the close request in it, closed with 1000 after that
+  batch. It now writes the whole queue up to the close request and closes with its code.
 - A request head with more than 32 header lines was dropped without a response (counted as
   `bad_request`): the parser had room for 32. A browser upgrade behind a CDN and a reverse proxy
   already carries 20–30 lines (client hints, cookies, `CF-*`, `X-Forwarded-*`,
